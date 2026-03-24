@@ -16,6 +16,10 @@ import { getActiveStrategy } from "./strategy-library.js";
 import { recordPositionSnapshot, recallForPool } from "./pool-memory.js";
 import { checkSmartWalletsOnPool } from "./smart-wallets.js";
 import { getTokenHolders, getTokenNarrative, getTokenInfo } from "./tools/token.js";
+import { runEvolutionCycle } from "./threshold-evolver.js";
+import { displayDashboard } from "./analytics-dashboard.js";
+import { cleanExpiredMemories } from "./memory.js";
+import { runAutoStudy } from "./lpagent-scheduler.js";
 
 log("startup", "DLMM LP Agent starting...");
 log("startup", `Mode: ${process.env.DRY_RUN === "true" ? "DRY RUN" : "LIVE"}`);
@@ -97,6 +101,46 @@ function stopCronJobs() {
 
 export function startCronJobs() {
   stopCronJobs(); // stop any running tasks before (re)starting
+
+  // Self-improvement cycle - runs every 6 hours
+  const evolutionTask = cron.schedule('0 */6 * * *', async () => {
+    log("cron", "Starting self-improvement cycle");
+    try {
+      // Clean expired memories
+      const cleaned = cleanExpiredMemories();
+      log("memory", `Cleaned ${cleaned.cleaned} expired memories`);
+      
+      // Run threshold evolution
+      const evolution = await runEvolutionCycle();
+      if (evolution.optimized) {
+        log("evolve", `Applied ${evolution.applied} threshold optimizations`);
+      }
+      
+      // Display analytics
+      if (process.env.ENABLE_ANALYTICS === 'true') {
+        displayDashboard('7d');
+      }
+    } catch (error) {
+      log("cron_error", `Self-improvement cycle failed: ${error.message}`);
+    }
+  });
+  _cronTasks.push(evolutionTask);
+
+  // LPAgent Auto-Study - runs at 9 AM and 9 PM UTC
+  const lpagentTask = cron.schedule('0 9,21 * * *', async () => {
+    log("cron", "Starting LPAgent auto-study");
+    try {
+      const result = await runAutoStudy();
+      if (result.success) {
+        log("lpagent", `Auto-study complete: ${result.poolsStudied} pools studied`);
+      } else {
+        log("lpagent", `Auto-study skipped: ${result.reason}`);
+      }
+    } catch (error) {
+      log("cron_error", `LPAgent auto-study failed: ${error.message}`);
+    }
+  });
+  _cronTasks.push(lpagentTask);
 
   const mgmtTask = cron.schedule(`*/${Math.max(1, config.schedule.managementIntervalMin)} * * * *`, async () => {
     if (_managementBusy) return;

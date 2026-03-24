@@ -1,7 +1,8 @@
-import OpenAI from "openai";
 import { buildSystemPrompt } from "./prompt.js";
 import { executeTool } from "./tools/executor.js";
 import { tools } from "./tools/definitions.js";
+import { getOpenAIClient } from "./openai-client.js";
+import { storeMemory, getMemoryData, queryMemories, updateMemory } from "./memory.js";
 
 const MANAGER_TOOLS  = new Set(["close_position", "claim_fees", "swap_token", "update_config", "get_position_pnl", "get_my_positions", "set_position_note", "add_pool_note"]);
 const SCREENER_TOOLS = new Set(["deploy_position", "get_active_bin", "get_top_candidates", "check_smart_wallets_on_pool", "get_token_holders", "get_token_narrative", "get_token_info", "search_pools", "get_pool_memory", "add_pool_note", "add_to_blacklist", "update_config", "get_wallet_balance", "get_my_positions"]);
@@ -11,6 +12,10 @@ function getToolsForRole(agentType) {
   if (agentType === "SCREENER") return tools.filter(t => SCREENER_TOOLS.has(t.function.name));
   return tools;
 }
+
+// Memory integration constants
+const MAX_HISTORY_LENGTH = 5;
+const DECISION_TRACKING_ENABLED = true;
 import { getWalletBalances } from "./tools/wallet.js";
 import { getMyPositions } from "./tools/dlmm.js";
 import { log } from "./logger.js";
@@ -18,14 +23,10 @@ import { config } from "./config.js";
 import { getStateSummary } from "./state.js";
 import { getLessonsForPrompt, getPerformanceSummary } from "./lessons.js";
 
-// OpenRouter uses the OpenAI-compatible API
-const client = new OpenAI({
-  baseURL: "https://openrouter.ai/api/v1",
-  apiKey: process.env.OPENROUTER_API_KEY,
-  timeout: 5 * 60 * 1000, // 5 min — free models can be slow (20 tok/s)
-});
+// OpenAI API client
+const client = getOpenAIClient();
 
-const DEFAULT_MODEL = process.env.LLM_MODEL || "openrouter/healer-alpha";
+const DEFAULT_MODEL = process.env.LLM_MODEL || "gpt-5.4-mini";
 
 /**
  * Core ReAct agent loop.
@@ -35,16 +36,45 @@ const DEFAULT_MODEL = process.env.LLM_MODEL || "openrouter/healer-alpha";
  * @returns {string} - The agent's final text response
  */
 export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHistory = [], agentType = "GENERAL", model = null, maxOutputTokens = null) {
+  const startTime = Date.now();
+  const decisionId = `decision_${startTime}_${Math.random().toString(36).substr(2, 9)}`;
+  
+  // Try to get cached context
+  const cacheKey = `context_${agentType}_${goal.slice(0, 50).replace(/\s+/g, '_')}`;
+  const cachedContext = getMemoryData(cacheKey);
+  
+  if (cachedContext && Date.now() - cachedContext.timestamp < 60000) {
+    log("memory", `Using cached context for ${agentType}`);
+  }
+  
   // Build dynamic system prompt with current portfolio state
   const [portfolio, positions] = await Promise.all([getWalletBalances(), getMyPositions()]);
   const stateSummary = getStateSummary();
   const lessons = getLessonsForPrompt({ agentType });
   const perfSummary = getPerformanceSummary();
-  const systemPrompt = buildSystemPrompt(agentType, portfolio, positions, stateSummary, lessons, perfSummary);
+  
+  // Get similar past decisions for context
+  const similarDecisions = queryMemories({ 
+    type: 'decision', 
+    limit: 3,
+    tags: [agentType.toLowerCase()]
+  });
+  
+  let memoryContext = '';
+  if (similarDecisions.length > 0) {
+    memoryContext = `\n\nRELEVANT PAST DECISIONS:\n${similarDecisions.map(d => 
+      `- ${d.data.action} on ${d.data.pool}: ${d.data.outcome?.success ? 'SUCCESS' : 'FAILED'}`
+    ).join('\n')}`;
+  }
+  
+  const systemPrompt = buildSystemPrompt(agentType, portfolio, positions, stateSummary, lessons, perfSummary) + memoryContext;
 
+  // Limit session history to prevent token overflow
+  const limitedHistory = sessionHistory.slice(-MAX_HISTORY_LENGTH);
+  
   const messages = [
     { role: "system", content: systemPrompt },
-    ...sessionHistory,          // inject prior conversation turns
+    ...limitedHistory,
     { role: "user", content: goal },
   ];
 
@@ -56,11 +86,11 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
       const activeModel = model || DEFAULT_MODEL;
 
       // Retry up to 3 times on transient provider errors (502, 503, 529)
-      const FALLBACK_MODEL = "stepfun/step-3.5-flash:free";
+      const FALLBACK_MODEL = "gpt-5.4-nano";
       let response;
       let usedModel = activeModel;
       for (let attempt = 0; attempt < 3; attempt++) {
-        response = await client.chat.completions.create({
+        response = await client.chatCompletionsCreate({
           model: usedModel,
           messages,
           tools: getToolsForRole(agentType),
@@ -101,7 +131,24 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
         }
         log("agent", "Final answer reached");
         log("agent", msg.content);
-        return { content: msg.content, userMessage: goal };
+        
+        // Store decision in memory
+        if (DECISION_TRACKING_ENABLED) {
+          const decision = {
+            timestamp: startTime,
+            cycle: agentType,
+            action: 'complete',
+            reasoning: msg.content.slice(0, 500),
+            context: { goal: goal.slice(0, 200) },
+            outcome: null,
+            steps: step + 1,
+            model: usedModel
+          };
+          storeMemory(decisionId, 'decision', decision, { tags: [agentType.toLowerCase(), 'complete'] });
+          log("memory", `Stored decision: ${decisionId}`);
+        }
+        
+        return { content: msg.content, userMessage: goal, decisionId };
       }
 
       // Execute each tool call in parallel
@@ -117,6 +164,21 @@ export async function agentLoop(goal, maxSteps = config.llm.maxSteps, sessionHis
         }
 
         const result = await executeTool(functionName, functionArgs);
+        
+        // Store tool execution in memory for tracking
+        if (DECISION_TRACKING_ENABLED && ['deploy_position', 'close_position', 'claim_fees'].includes(functionName)) {
+          const actionMemory = {
+            timestamp: Date.now(),
+            decision_id: decisionId,
+            action: functionName,
+            args: functionArgs,
+            result: result.success ? 'success' : 'failed',
+            error: result.error || null
+          };
+          storeMemory(`${decisionId}_action_${Date.now()}`, 'trade', actionMemory, { 
+            tags: [functionName, result.success ? 'success' : 'failed'] 
+          });
+        }
 
         return {
           role: "tool",

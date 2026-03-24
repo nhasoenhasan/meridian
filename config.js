@@ -45,7 +45,7 @@ export const config = {
     outOfRangeBinsToClose: u.outOfRangeBinsToClose ?? 5,
     outOfRangeWaitMinutes: u.outOfRangeWaitMinutes ?? 30,
     minVolumeToRebalance:  u.minVolumeToRebalance  ?? 1000,
-    emergencyPriceDropPct: u.emergencyPriceDropPct ?? -50,
+    emergencyPriceDropPct: u.emergencyPriceDropPct ?? -30,
     takeProfitFeePct:      u.takeProfitFeePct      ?? 5,
     minSolToOpen:          u.minSolToOpen          ?? 0.55,
     deployAmountSol:       u.deployAmountSol       ?? 0.5,
@@ -71,9 +71,9 @@ export const config = {
     temperature: u.temperature ?? 0.373,
     maxTokens:   u.maxTokens   ?? 4096,
     maxSteps:    u.maxSteps    ?? 20,
-    managementModel: u.managementModel ?? process.env.LLM_MODEL ?? "openrouter/healer-alpha",
-    screeningModel:  u.screeningModel  ?? process.env.LLM_MODEL ?? "openrouter/hunter-alpha",
-    generalModel:    u.generalModel    ?? process.env.LLM_MODEL ?? "openrouter/healer-alpha",
+    managementModel: u.managementModel ?? process.env.LLM_MODEL ?? "gpt-5.4-mini",
+    screeningModel:  u.screeningModel  ?? process.env.LLM_MODEL ?? "gpt-5.4-mini",
+    generalModel:    u.generalModel    ?? process.env.LLM_MODEL ?? "gpt-5.4-mini",
   },
 
   // ─── Common Token Mints ────────────────
